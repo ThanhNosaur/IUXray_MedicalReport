@@ -1,0 +1,20 @@
+{
+  "RG_E": {
+    "delta": 0.035,
+    "ci95_low": 0.0196,
+    "ci95_high": 0.0498,
+    "p_value": 0.0
+  },
+  "RG_ER": {
+    "delta": 0.0332,
+    "ci95_low": 0.018,
+    "ci95_high": 0.0477,
+    "p_value": 0.0
+  },
+  "RG_ER_bar": {
+    "delta": 0.0484,
+    "ci95_low": 0.0305,
+    "ci95_high": 0.0651,
+    "p_value": 0.0
+  }
+}

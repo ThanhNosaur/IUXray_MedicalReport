@@ -102,7 +102,7 @@ for res in ["wordnet", "omw-1.4", "punkt"]:
 
 DEVICE = "cuda"
 assert torch.cuda.is_available(), "Please select GPU runtime (L4/T4/A100) in Colab!"
-USE_BF16 = torch.cuda.is_bf16_supported()
+USE_BF16 = torch.cuda.get_device_capability()[0] >= 8
 print(f"GPU: {torch.cuda.get_device_name(0)} | VRAM: {torch.cuda.get_device_properties(0).total_memory/1e9:.1f} GB | bf16={USE_BF16}", flush=True)
 
 SEED = 42
@@ -181,45 +181,47 @@ TE_IDX = [i for i, r in enumerate(RECORDS) if r["split"] == "test"]
 print("IU X-Ray Cohort:", dict(Counter(r["split"] for r in RECORDS)), flush=True)
 
 # 1. Extract 14-condition 4-state labels (0=BLA, 1=POS, 2=NEG, 3=UNC) for training PromptMRG's diagnosis head
-#    Using Stanford CheXbert (exact labeler used in PromptMRG AAAI 2024)
+#    Using Stanford CheXbert directly in batched GPU mode (exact labeler used in PromptMRG AAAI 2024)
 from huggingface_hub import hf_hub_download
+from transformers import BertModel
 cache_path = Path("/root/.cache/chexbert/chexbert.pth")
 if not cache_path.exists():
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(hf_hub_download(repo_id="StanfordAIMI/RRG_scorers", filename="chexbert.pth"), cache_path)
-from f1chexbert import F1CheXbert
-cb_labeler = F1CheXbert()
+
+class _CheXbertLabeler(nn.Module):
+    def __init__(self, ckpt_path, device):
+        super().__init__()
+        self.device = device
+        self.tokenizer = BertTokenizer.from_pretrained("bert-base-uncased")
+        cfg = BertConfig.from_pretrained("bert-base-uncased")
+        self.bert = BertModel(cfg)
+        h = self.bert.pooler.dense.in_features
+        self.linear_heads = nn.ModuleList([nn.Linear(h, 4) for _ in range(13)] + [nn.Linear(h, 2)])
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        sd = ckpt["model_state_dict"] if "model_state_dict" in ckpt else ckpt
+        new_sd = {
+            k.replace("module.bert.", "bert.").replace("module.linear_heads.", "linear_heads."): v
+            for k, v in sd.items() if k != "module.bert.embeddings.position_ids" and k != "bert.embeddings.position_ids"
+        }
+        missing, _ = self.load_state_dict(new_sd, strict=False)
+        assert not any("linear_heads" in k for k in missing), f"CheXbert weights failed to load: {missing[:5]}"
+        self.to(device).eval()
+
+    @torch.inference_mode()
+    def predict_batch(self, texts, batch_size=64):
+        preds = []
+        for s in range(0, len(texts), batch_size):
+            bt = [re.sub(r"\s+", " ", t.replace("\n", " ")).strip() for t in texts[s:s+batch_size]]
+            enc = self.tokenizer(bt, padding=True, truncation=True, max_length=512, return_tensors="pt").to(self.device)
+            cls = self.bert(**enc).last_hidden_state[:, 0, :]
+            out = torch.stack([head(cls).argmax(dim=1) for head in self.linear_heads], dim=1)
+            preds.append(out.cpu().numpy())
+        return np.concatenate(preds, axis=0).astype(np.int64)
+
+cb_labeler = _CheXbertLabeler(str(cache_path), DEVICE)
 all_reports = [r["report"] for r in RECORDS]
-raw_cb = cb_labeler.get_label(all_reports) if hasattr(cb_labeler, "get_label") else None
-if raw_cb is None:
-    # Fallback: label directly via internal chexbert model or clinical regex
-    CLIN_MAP = [
-        r"\benlarged\s+cardiomediastin", r"\bcardiomegaly|enlarged\s+heart", r"\bopacit", r"\blesion|nodule|mass",
-        r"\bedema\b", r"\bconsolidation", r"\bpneumonia", r"\batelectasis", r"\bpneumothorax",
-        r"\beffusion", r"\bpleural\s+thickening", r"\bfracture", r"\bcatheter|tube|pacemaker|sternotomy|clip", r"\bno\s+acute|normal\b"
-    ]
-    NEG_RE = re.compile(r"\b(?:no|without|absent|free\s+of|negative\s+for|resolved|no\s+evidence\s+of)\b")
-    CLS_LABELS = np.zeros((len(RECORDS), 14), dtype=np.int64)
-    for i, rep in enumerate(all_reports):
-        for c_idx, pat in enumerate(CLIN_MAP):
-            m = re.search(pat, rep)
-            if m:
-                if c_idx == 13:
-                    CLS_LABELS[i, c_idx] = 1
-                else:
-                    is_neg = bool(NEG_RE.search(rep[max(0, m.start() - 40):m.start()]))
-                    CLS_LABELS[i, c_idx] = 2 if is_neg else 1
-else:
-    # CheXbert outputs: blank/nan -> 0 (BLA), 1 -> 1 (POS), 0 -> 2 (NEG), -1 -> 3 (UNC)
-    arr = np.asarray(raw_cb)
-    CLS_LABELS = np.zeros((len(RECORDS), 14), dtype=np.int64)
-    for i in range(len(RECORDS)):
-        for j in range(min(14, arr.shape[1])):
-            v = arr[i, j]
-            if v == 1: CLS_LABELS[i, j] = 1
-            elif v == 0: CLS_LABELS[i, j] = 2
-            elif v == -1: CLS_LABELS[i, j] = 3
-            else: CLS_LABELS[i, j] = 0
+CLS_LABELS = cb_labeler.predict_batch(all_reports, batch_size=64)
 del cb_labeler; gc.collect(); torch.cuda.empty_cache()
 
 # Base positive probabilities strictly on TR_IDX (for PromptMRG logit adjustment, zero leakage!)
@@ -389,6 +391,25 @@ def build_polarity_weights_for_bert(prompt_str, report_str, tok, max_len=140, w_
             weights[idx] = float(w_anat)
     return torch.tensor(ids, dtype=torch.long), torch.tensor(weights, dtype=torch.float32), p_len
 
+class CrossAttnBertLMHeadModel(BertLMHeadModel):
+    """BertLMHeadModel subclass that forwards and beam-expands encoder_hidden_states during .generate()."""
+    def prepare_inputs_for_generation(self, input_ids, past_key_values=None, attention_mask=None, use_cache=True, **model_kwargs):
+        inputs = super().prepare_inputs_for_generation(
+            input_ids, past_key_values=past_key_values, attention_mask=attention_mask, use_cache=use_cache, **model_kwargs
+        )
+        enc_h = model_kwargs.get("encoder_hidden_states")
+        enc_m = model_kwargs.get("encoder_attention_mask")
+        if enc_h is not None:
+            if enc_h.size(0) != inputs["input_ids"].size(0):
+                rep = inputs["input_ids"].size(0) // enc_h.size(0)
+                enc_h = enc_h.repeat_interleave(rep, dim=0)
+                if enc_m is not None:
+                    enc_m = enc_m.repeat_interleave(rep, dim=0)
+            inputs["encoder_hidden_states"] = enc_h
+            if enc_m is not None:
+                inputs["encoder_attention_mask"] = enc_m
+        return inputs
+
 class PromptMRGModel(nn.Module):
     """Unified implementation of:
       - mode='baseline': Official PromptMRG (ResNet-101 avg + Cross-Modal Memory + 14x4 cls_head + BERT-base)
@@ -423,8 +444,8 @@ class PromptMRGModel(nn.Module):
         cfg = BertConfig.from_pretrained("bert-base-uncased")
         cfg.is_decoder = True
         cfg.add_cross_attention = True
-        cfg.encoder_width = vis_dim
-        self.decoder = BertLMHeadModel.from_pretrained("bert-base-uncased", config=cfg)
+        self.enc_proj = nn.Linear(vis_dim, cfg.hidden_size)
+        self.decoder = CrossAttnBertLMHeadModel.from_pretrained("bert-base-uncased", config=cfg)
         self.decoder.resize_token_embeddings(len(tok))
         self.register_buffer("base_probs_log", torch.log(torch.tensor(BASE_PROBS, dtype=torch.float32)))
 
@@ -437,7 +458,7 @@ class PromptMRGModel(nn.Module):
             return sp_fused, avg_fused, torch.cat([pf, pl], dim=-1)
         return sp_in, avg_in, None
 
-    def predict_diagnosis(self, avg_fused, clip_mem, extra_probs=None):
+    def predict_diagnosis(self, avg_fused, clip_mem, extra_probs=None, apply_logit_adj=True):
         mem_h = self.mem_enc(clip_mem)                                  # [B, K, 512]
         q = self.vis_proj(avg_fused).unsqueeze(1)                       # [B, 1, 512]
         hs, _ = self.mem_attn(q, mem_h, mem_h)                          # [B, 1, 512]
@@ -445,20 +466,22 @@ class PromptMRGModel(nn.Module):
         if extra_probs is not None:
             feats.append(extra_probs)
         logits = self.cls_head(torch.cat(feats, dim=-1)).view(-1, 4, 14)  # [B, 4, 14]
-        # PromptMRG logit adjustment for positive class (index 1)
-        logits = logits.clone()
-        logits[:, 1, :] = logits[:, 1, :] + self.base_probs_log.view(1, -1)
+        # Exact PromptMRG (AAAI 2024): apply logit adjustment ONLY during training, NOT at inference!
+        if apply_logit_adj:
+            logits = logits.clone()
+            logits[:, 1, :] = logits[:, 1, :] + self.base_probs_log.view(1, -1)
         return logits
 
     def forward(self, sp_in, avg_in, clip_mem, input_ids, attn_mask, labels, cls_labels, pos_weights=None, probs_in=None):
         sp_f, avg_f, extra_p = self.encode_visual(sp_in, avg_in, probs_in)
-        cls_logits = self.predict_diagnosis(avg_f, clip_mem, extra_p)
+        cls_logits = self.predict_diagnosis(avg_f, clip_mem, extra_p, apply_logit_adj=True)
         loss_cls = F.cross_entropy(cls_logits, cls_labels)
 
-        enc_att = torch.ones(sp_f.size()[:-1], device=sp_f.device, dtype=torch.long)
+        enc_h = self.enc_proj(sp_f)
+        enc_att = torch.ones(enc_h.size()[:-1], device=enc_h.device, dtype=torch.long)
         out = self.decoder(
             input_ids=input_ids, attention_mask=attn_mask,
-            encoder_hidden_states=sp_f, encoder_attention_mask=enc_att,
+            encoder_hidden_states=enc_h, encoder_attention_mask=enc_att,
             return_dict=True,
         )
         # Shift logits & labels for causal LM
@@ -475,7 +498,7 @@ class PromptMRGModel(nn.Module):
     @torch.inference_mode()
     def generate_reports(self, sp_in, avg_in, clip_mem, probs_in=None, num_beams=3, max_new_tokens=110, min_new_tokens=0, lp=1.0, nrep=0):
         sp_f, avg_f, extra_p = self.encode_visual(sp_in, avg_in, probs_in)
-        cls_logits = self.predict_diagnosis(avg_f, clip_mem, extra_p)
+        cls_logits = self.predict_diagnosis(avg_f, clip_mem, extra_p, apply_logit_adj=False)
         pred_states = cls_logits.argmax(dim=1).cpu().numpy()  # [B, 14]
         prompts = [build_prompt_string(st) for st in pred_states]
         enc = self.tok(prompts, padding=True, return_tensors="pt").to(sp_f.device)
@@ -483,14 +506,17 @@ class PromptMRGModel(nn.Module):
         # Strip trailing [SEP] from prompt
         prompt_ids = enc.input_ids[:, :-1]
         prompt_att = enc.attention_mask[:, :-1]
-        enc_att = torch.ones(sp_f.size()[:-1], device=sp_f.device, dtype=torch.long)
-        out_ids = self.decoder.generate(
-            input_ids=prompt_ids, attention_mask=prompt_att,
-            encoder_hidden_states=sp_f, encoder_attention_mask=enc_att,
-            num_beams=num_beams, do_sample=False, max_new_tokens=max_new_tokens,
-            min_new_tokens=min_new_tokens, length_penalty=lp, no_repeat_ngram_size=nrep,
-            eos_token_id=self.tok.sep_token_id, pad_token_id=self.tok.pad_token_id,
-        )
+        enc_h = self.enc_proj(sp_f)
+        enc_att = torch.ones(enc_h.size()[:-1], device=enc_h.device, dtype=torch.long)
+        amp_dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+        with torch.amp.autocast("cuda", dtype=amp_dtype):
+            out_ids = self.decoder.generate(
+                input_ids=prompt_ids, attention_mask=prompt_att,
+                encoder_hidden_states=enc_h, encoder_attention_mask=enc_att,
+                num_beams=num_beams, do_sample=False, max_new_tokens=max_new_tokens,
+                min_new_tokens=min_new_tokens, length_penalty=lp, no_repeat_ngram_size=nrep,
+                eos_token_id=self.tok.sep_token_id, pad_token_id=self.tok.pad_token_id,
+            )
         gen_only = out_ids[:, prompt_ids.size(1):]
         return [" ".join(t.lower().split()) for t in self.tok.batch_decode(gen_only, skip_special_tokens=True)]
 '''
@@ -518,8 +544,9 @@ def score_strict(refs, hyps):
 
 def score_radgraph(refs, hyps):
     from radgraph import F1RadGraph
+    safe_hyps = [h if h.strip() else "." for h in hyps]
     sc = F1RadGraph(reward_level="all", model_type="radgraph-xl")
-    _, per_r, _, _ = sc(hyps=hyps, refs=refs)
+    _, per_r, _, _ = sc(hyps=safe_hyps, refs=refs)
     res = {
         "RG_E": float(np.mean(per_r[0])), "RG_ER": float(np.mean(per_r[1])), "RG_ER_bar": float(np.mean(per_r[2])),
         "per_sample_RG_E": [float(x) for x in per_r[0]],
@@ -576,45 +603,64 @@ def collate_pmrg(batch):
         torch.from_numpy(np.stack(prs, 0)).float(),
     )
 
-def run_arm(tag, mode, sp_arr, avg_arr, pr_arr=None, epochs=15):
+def run_arm(tag, mode, sp_arr, avg_arr, pr_arr=None, epochs=18):
     seed_all(SEED)
     vis_dim = sp_arr.shape[-1]
     model = PromptMRGModel(TOK, mode=mode, vis_dim=vis_dim).to(DEVICE)
     tr_loader = DataLoader(PMRGDataset(TR_IDX, sp_arr, avg_arr, CLIP_MEM, CLS_LABELS, pr_arr), batch_size=16, shuffle=True, collate_fn=collate_pmrg)
     va_loader = DataLoader(PMRGDataset(VA_IDX, sp_arr, avg_arr, CLIP_MEM, CLS_LABELS, pr_arr), batch_size=32, shuffle=False, collate_fn=collate_pmrg)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=5e-5, weight_decay=0.05)
+    # Differential LR: 5e-5 for pretrained BERT, 2e-4 for newly initialized cross-attention/projection/cls/gate layers
+    bert_params, new_params = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad: continue
+        if name.startswith("decoder.") and "crossattention" not in name:
+            bert_params.append(p)
+        else:
+            new_params.append(p)
+    opt = torch.optim.AdamW([
+        {"params": bert_params, "lr": 5e-5},
+        {"params": new_params, "lr": 2e-4},
+    ], weight_decay=0.05)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=5e-6)
+    use_native_bf16 = torch.cuda.get_device_capability()[0] >= 8
+    amp_dtype = torch.bfloat16 if use_native_bf16 else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=not use_native_bf16)
     best_val, best_state, bad = float("inf"), None, 0
 
     for ep in range(1, epochs + 1):
         model.train()
         for sp, avg, mem, inp, att, lab, clsl, pws, pr in tr_loader:
             opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16 if USE_BF16 else torch.float16):
+            with torch.amp.autocast("cuda", dtype=amp_dtype):
                 lm_l, cls_l = model(sp.to(DEVICE), avg.to(DEVICE), mem.to(DEVICE), inp.to(DEVICE), att.to(DEVICE),
                                     lab.to(DEVICE), clsl.to(DEVICE), pos_weights=pws.to(DEVICE),
                                     probs_in=pr.to(DEVICE) if mode == "plus" else None)
                 loss = lm_l + 4.0 * cls_l
-            loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(opt)
+            scaler.update()
         sched.step()
 
-        model.eval(); vs, nb = 0.0, 0
+        model.eval(); vs_lm, vs_cls, nb = 0.0, 0.0, 0
         with torch.inference_mode():
             for sp, avg, mem, inp, att, lab, clsl, _, pr in va_loader:
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16 if USE_BF16 else torch.float16):
-                    lm_l, _ = model(sp.to(DEVICE), avg.to(DEVICE), mem.to(DEVICE), inp.to(DEVICE), att.to(DEVICE),
-                                    lab.to(DEVICE), clsl.to(DEVICE), pos_weights=None,
-                                    probs_in=pr.to(DEVICE) if mode == "plus" else None)
-                vs += float(lm_l.item()); nb += 1
-        vn = vs / max(1, nb)
+                with torch.amp.autocast("cuda", dtype=amp_dtype):
+                    lm_l, cls_l = model(sp.to(DEVICE), avg.to(DEVICE), mem.to(DEVICE), inp.to(DEVICE), att.to(DEVICE),
+                                        lab.to(DEVICE), clsl.to(DEVICE), pos_weights=None,
+                                        probs_in=pr.to(DEVICE) if mode == "plus" else None)
+                vs_lm += float(lm_l.item()); vs_cls += float(cls_l.item()); nb += 1
+        vn_lm = vs_lm / max(1, nb); vn_cls = vs_cls / max(1, nb)
+        vn = vn_lm + 0.25 * vn_cls
         if vn < best_val - 1e-4:
             best_val, bad = vn, 0
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         else:
             bad += 1
-        print(f"[{tag}] Ep {ep:02d} | val_lm={vn:.4f} | best={best_val:.4f}", flush=True)
-        if bad >= 4: break
+        print(f"[{tag}] Ep {ep:02d} | val_lm={vn_lm:.4f} | val_cls={vn_cls:.4f} | best={best_val:.4f}", flush=True)
+        if bad >= 5: break
 
     model.load_state_dict(best_state); model.eval()
 
@@ -623,7 +669,7 @@ def run_arm(tag, mode, sp_arr, avg_arr, pr_arr=None, epochs=15):
     if mode == "plus":
         va_sub = VA_IDX[:150]; va_refs = [RECORDS[i]["report"] for i in va_sub]
         best_sc = -1.0
-        for mn, lp_v, nr in [(0, 1.0, 0), (24, 1.3, 3), (30, 1.5, 3)]:
+        for mn, lp_v, nr in [(0, 1.0, 0), (32, 1.3, 3), (42, 1.5, 3)]:
             vp = []
             for s in range(0, len(va_sub), 16):
                 idx_b = va_sub[s:s+16]
@@ -668,10 +714,15 @@ def run_arm(tag, mode, sp_arr, avg_arr, pr_arr=None, epochs=15):
     print("DONE", tag, json.dumps(row, ensure_ascii=False), flush=True)
     return row, rg, preds
 
-r_base, rg_base, p_base = run_arm("PromptMRG_Baseline_AAAI2024", "baseline", RN_SP, RN_AVG, pr_arr=None, epochs=15)
-r_plus, rg_plus, p_plus = run_arm("PromptMRG_Plus_TXRV_DVGate_PolLoss", "plus", TX_SP, TX_AVG, pr_arr=TX_PR, epochs=15)
+r_base, rg_base, p_base = run_arm("PromptMRG_Baseline_AAAI2024", "baseline", RN_SP, RN_AVG, pr_arr=None, epochs=18)
+r_plus, rg_plus, p_plus = run_arm("PromptMRG_Plus_TXRV_DVGate_PolLoss", "plus", TX_SP, TX_AVG, pr_arr=TX_PR, epochs=18)
 
 # Extended ReXrank Metrics (BERTScore + RaTEScore + CheXbert-14/5)
+try:
+    from loguru import logger as _loguru_logger
+    _loguru_logger.remove()
+except Exception:
+    pass
 te_refs = [RECORDS[i]["report"] for i in TE_IDX]
 EXT = {}
 from bert_score import score as bs_score
