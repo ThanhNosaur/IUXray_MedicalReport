@@ -1,0 +1,3 @@
+,BERTScore_F1,RaTEScore,CheXbert_Acc,CheXbert14_uF1,CheXbert5_uF1,CheXbert5_mF1
+PromptMRG_Baseline_AAAI2024,0.4597,0.6106,0.7703,0.3293,0.0292,0.014
+PromptMRG_RadDINO_DVGate_PolLoss,0.4707,0.6322,0.7799,0.3698,0.015,0.0075

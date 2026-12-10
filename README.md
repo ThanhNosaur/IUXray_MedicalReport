@@ -1,89 +1,81 @@
-# IUXray_MedicalReport — Cải tiến PromptMRG (AAAI 2024) cho Sinh Báo cáo X-quang Ngực
+# IUXray_MedicalReport — Cải tiến PromptMRG (AAAI 2024) với **Rad-DINO** cho Sinh Báo cáo X-quang Ngực
 
-Đồ án môn học: **Sinh báo cáo X-quang ngực tự động trên tập dữ liệu IU X-Ray** phát triển trực tiếp từ mã nguồn chính chủ của bài báo **PromptMRG (Jin et al., AAAI 2024)**.
-
----
-
-## 1. Bài báo gốc & Mã nguồn tham chiếu
-- **Bài báo gốc:** Haibo Jin, Haoxuan Che, Yi Lin, Hao Chen, *"PromptMRG: Diagnosis-Driven Prompts for Medical Report Generation"*, **AAAI 2024**.
-- **Mã nguồn chính chủ:** [github.com/jhb86253817/PromptMRG](https://github.com/jhb86253817/PromptMRG) *(lưu nguyên bản tham chiếu trong thư mục `promptmrg_official/`)*.
-- **Dữ liệu:** Indiana University Chest X-Ray (**IU X-Ray**, `2,780` ca đủ cặp ảnh *Frontal + Lateral*, chia `1,945 Train / 417 Val / 418 Test`, `seed=42`, đích `Findings + Impression`).
+Đồ án môn học (**CS232 – Tính toán đa phương tiện, UIT**): Xây dựng hệ thống **Sinh báo cáo X-quang ngực tự động đa phương thức (Ảnh 2 góc chụp + Truy hồi xuyên phương thức CLIP + Sinh ngôn ngữ)** trên tập **IU X-Ray**, phát triển từ mã nguồn chính chủ **PromptMRG (Jin et al., AAAI 2024)**.
 
 ---
 
-## 2. Ba cải tiến đề xuất (`PromptMRG++`)
+## 1. Tổng quan Bài toán & Bài báo gốc
+- **Bài báo gốc:** Haibo Jin, Haoxuan Che, Yi Lin, Hao Chen, *"PromptMRG: Diagnosis-Driven Prompts for Medical Report Generation"*, **AAAI 2024** ([github.com/jhb86253817/PromptMRG](https://github.com/jhb86253817/PromptMRG), lưu tham chiếu tại `promptmrg_official/`).
+- **Dữ liệu:** Indiana University Chest X-Ray (**IU X-Ray**), `2,780` ca đủ cặp ảnh **Frontal + Lateral**, chia theo bệnh nhân (`seed=42`, 0% data leakage): `1,945 Train / 417 Val / 418 Test`, đích `Findings + Impression`.
 
-| Thành phần | `PromptMRG` Gốc (AAAI 2024) | `PromptMRG++` Đề xuất | Lý do khoa học |
+---
+
+## 2. Kiến trúc & 3 Cải tiến đề xuất (`PromptMRG_RadDINO`)
+
+| Thành phần | `PromptMRG` Gốc (AAAI 2024) | `PromptMRG_RadDINO` Đề xuất | Vai trò & Lý do đặt kỹ thuật tại vị trí đó |
 | :--- | :--- | :--- | :--- |
-| **1. Vision Backbone** | `ResNet-101` (pretrain ImageNet) | **`TorchXRayVision DenseNet-121 (all)` + 18 xác suất bệnh lý** | Đặc trưng chuyên sâu X-quang ngực đa bệnh viện giúp nhận diện tốt hơn các tổn thương tim phổi hiếm. |
-| **2. Trộn 2 góc chụp** | Trung bình đơn giản `(Frontal + Lateral) / 2` | **`Pathology-Guided Dual-View Gate`** $\alpha = \sigma(W_g[p_f; p_l; |p_f - p_l|])$ | Phân bổ trọng số thích ứng giữa phim thẳng và phim nghiêng theo chênh lệch xác suất bệnh lý từng ca. |
-| **3. Hàm mất mát & Giải mã** | Cross-Entropy đồng đều + Beam mặc định | **`Polarity-Aware Entity-Assertion Loss`** (`w_pos=3.0, w_neg=2.0, w_anat=1.5`) + **Val-Calib** | Chống mất cân bằng lớp dương tính/âm tính (~85% âm tính trên IU X-Ray) và giảm phạt độ dài (BP). |
+| **1. Vision Backbone** | `ResNet-101` (pretrain ImageNet) | **`microsoft/rad-dino`** (DINOv2 ViT-B/14 chuyên X-quang ngực) + `AdaptiveAvgPool2d(7×7)` | Học sẵn cấu trúc giải phẫu tim–phổi trên ảnh X-quang xám; gom 1.369 patch về `7×7=49` vùng không gian giúp Cross-Attention gọn và tránh overfit. |
+| **2. Trộn 2 góc chụp** | Trung bình `(Frontal + Lateral) / 2` | **`Semantic Dual-View Gate`** $\alpha = \sigma(W_g[v_f; v_l; |v_f - v_l|])$ | Nhiều tổn thương chỉ thấy rõ ở 1 trong 2 góc chụp; cổng $\alpha$ tự điều phối trọng số Frontal/Lateral riêng cho từng ca bệnh thay vì pha loãng 50/50. |
+| **3. Truy hồi & Chẩn đoán** | `CLIP Memory (Top-16)` + `cls_head` (14×4) + `Logit Adjustment` | Giữ `CLIP Memory` + nối thêm $|v_f - v_l|$ vào `cls_head`; bật `Logit Adjustment` **chỉ lúc Train**, tắt lúc Inference | Truy hồi 16 hồ sơ Train tương tự hỗ trợ chẩn đoán 14 bệnh lý làm prompt mồi `[DEC] [BLA] [POS]...`; đặt rào cản `log(base_probs)` lúc train để chống lệch lớp dài đuôi. |
+| **4. Giải mã & Hàm mất mát** | `BERT-base` Cross-Attention + Cross-Entropy đồng đều | `CrossAttnBertLMHeadModel` + **`Polarity-Aware Loss`** (`w_pos=3.0, w_neg=2.0, w_anat=1.5`) + **Differential LR** + **Val-Calib** | Đánh trọng số cao cho từ bệnh lý khẳng định & từ phủ định thay vì để ~75% từ nối chi phối gradient; Differential LR (`5e-5` BERT / `2e-4` lớp mới) giúp lớp mới hội tụ tốt. |
 
 ---
 
-## 3. Cấu trúc Thư mục
+## 3. Phân công gợi ý cho nhóm 2 người
+- **Thành viên 1 (Nhánh Thị giác, Truy hồi Đa phương tiện & Gộp 2 góc chụp):** Tiền xử lý IU X-Ray, trích xuất đặc trưng `Rad-DINO`, xây dựng `CLIP Cross-Modal Retrieval Memory`, phân tích cơ chế `Semantic Dual-View Gate`.
+- **Thành viên 2 (Nhánh Chẩn đoán, Sinh báo cáo & Đánh giá ReXrank):** Gắn nhãn CheXbert 14×4, `cls_head` + Logit Adjustment, `CrossAttnBertLMHeadModel` + `Polarity-Aware Loss` + `Val-Calib`, đánh giá toàn bộ chỉ số & phân tích định tính.
+
+---
+
+## 4. Kết quả Thực nghiệm (`PromptMRG_Baseline` vs `PromptMRG_RadDINO`, 418 ca Test, Kaggle GPU T4)
+
+### 4.1. Chỉ số NLP (Strict) & RadGraph-XL
+| Nhánh | BLEU-1 | BLEU-2 | BLEU-3 | BLEU-4 | ROUGE-L | METEOR | Unique | BP | RG_E | RG_ER | RG_ER_bar |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `PromptMRG_Baseline` (AAAI 2024) | 0.3290 | 0.1990 | 0.1320 | 0.0897 | 0.2939 | 0.3078 | 26 | 0.7302 | 0.3564 | 0.3237 | 0.2135 |
+| **`PromptMRG_RadDINO` (Đề xuất)** | **0.3602** | **0.2256** | **0.1535** | **0.1085** | **0.2990** | **0.3319** | **63 (×2.4)** | **0.8675** | **0.3604** | **0.3297** | **0.2361** |
+| **Chênh lệch ($\Delta$)** | **+0.0312** | **+0.0266** | **+0.0215** | **+0.0188** | **+0.0051** | **+0.0241** | **+37** | **+0.1373** | +0.0040 | +0.0060 | **+0.0226** |
+
+### 4.2. Chỉ số ReXrank mở rộng (Semantic & Clinical)
+| Nhánh | BERTScore_F1 | RaTEScore | CheXbert_Acc | CheXbert14_uF1 | CheXbert5_uF1 | CheXbert5_mF1 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `PromptMRG_Baseline` (AAAI 2024) | 0.4597 | 0.6106 | 0.7703 | 0.3293 | **0.0292** | **0.0140** |
+| **`PromptMRG_RadDINO` (Đề xuất)** | **0.4707** | **0.6322** | **0.7799** | **0.3698** | 0.0150 | 0.0075 |
+
+### 4.3. Kiểm định thống kê Paired Bootstrap 95% CI (2.000 lần lấy mẫu)
+- **`RG_ER_bar` (đầy đủ Thực thể + Quan hệ + Khẳng định/Phủ định):** $\Delta = +0.0226$, 95% CI `[+0.0063, +0.0397]`, **`p = 0.010`** *(có ý nghĩa thống kê, $p < 0.05$)*.
+- **`RG_E` / `RG_ER`:** $\Delta = +0.0040$ (`p = 0.625`) / $\Delta = +0.0060$ (`p = 0.440`).
+
+---
+
+## 5. Cấu trúc Thư mục
 ```text
 IUXray_MedicalReport/
 ├── README.md
 ├── promptmrg_official/                                         # Mã nguồn chính chủ PromptMRG (AAAI 2024)
 ├── src/
-│   └── build_colab_promptmrg_exp.py                            # Script sinh notebook thực nghiệm tự chứa
+│   ├── build_kaggle_raddino_exp.py                             # Script sinh notebook Rad-DINO (Kaggle GPU/TPU & Colab)
+│   └── build_colab_promptmrg_exp.py                            # Script bản thử nghiệm trước (TXRV DenseNet-121)
 ├── notebooks/
-│   └── 01_PromptMRG_Baseline_vs_PromptMRGPlus_ColabL4.ipynb    # Notebook Colab Pro L4 chạy đối chứng 2 nhánh
-└── results/
-    ├── promptmrg_comparison_summary.csv                        # Bảng tổng hợp NLP + RadGraph-XL
-    ├── promptmrg_extended_metrics.csv                          # Bảng tổng hợp ReXrank (BERTScore, RaTEScore, CheXbert-14/5)
-    ├── promptmrg_bootstrap_ci.json                             # Kiểm định Paired Bootstrap 95% CI (2,000 lần)
-    ├── PromptMRG_Baseline_AAAI2024.json                        # Dự đoán chi tiết 418 ca Test (Baseline)
-    └── PromptMRG_Plus_TXRV_DVGate_PolLoss.json                 # Dự đoán chi tiết 418 ca Test (PromptMRG++)
+│   ├── 02_PromptMRG_Baseline_vs_RadDINO_Kaggle.ipynb           # Notebook chính: PromptMRG Baseline vs Rad-DINO
+│   └── 01_PromptMRG_Baseline_vs_PromptMRGPlus_ColabL4.ipynb    # Notebook bản thử nghiệm trước (Colab L4)
+├── results_raddino/                                            # Kết quả chính thức của phiên bản Rad-DINO
+│   ├── promptmrg_raddino_comparison_summary.csv
+│   ├── promptmrg_raddino_extended_metrics.csv
+│   ├── promptmrg_raddino_bootstrap_ci.json
+│   ├── PromptMRG_Baseline_AAAI2024.json
+│   └── PromptMRG_RadDINO_DVGate_PolLoss.json
+└── results/                                                    # Kết quả lưu trữ bản thử nghiệm trước
 ```
 
 ---
 
-## 4. Kết quả Thực nghiệm (418 ca Test IU X-Ray, `seed=42`, GPU L4)
-
-### 4.1. Chỉ số NLP (Strict) & RadGraph-XL
-| Nhánh | BLEU-1 | BLEU-2 | BLEU-3 | BLEU-4 | ROUGE-L | METEOR | BP | RG_E | RG_ER | RG_ER_bar | Unique |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `PromptMRG_Baseline` (AAAI 2024) | 0.3057 | 0.1909 | 0.1308 | 0.0932 | 0.2999 | 0.2962 | 0.6688 | 0.3685 | 0.3346 | 0.2407 | 71 |
-| **`PromptMRG_Plus` (Đề xuất)** | **0.3612** | **0.2251** | **0.1511** | **0.1037** | **0.3162** | **0.3429** | **0.7772** | **0.4035** | **0.3678** | **0.2891** | 23 |
-| **Chênh lệch ($\Delta$)** | **+0.0555** | **+0.0342** | **+0.0203** | **+0.0105** | **+0.0163** | **+0.0467** | **+0.1084** | **+0.0350** | **+0.0332** | **+0.0484** | — |
-
-### 4.2. Chỉ số ReXrank mở rộng (Semantic & Clinical)
-| Nhánh | BERTScore_F1 | RaTEScore | CheXbert_Acc | CheXbert14_uF1 | CheXbert5_uF1 | CheXbert5_mF1 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `PromptMRG_Baseline` (AAAI 2024) | 0.4544 | **0.6025** | 0.7775 | 0.3641 | 0.0153 | 0.0078 |
-| **`PromptMRG_Plus` (Đề xuất)** | **0.4932** | 0.5961 | **0.7775** | 0.3638 | **0.0876 (×5.7)** | **0.0421 (×5.4)** |
-
-### 4.3. Kiểm định thống kê Paired Bootstrap 95% CI (2.000 lần lấy mẫu)
-| Chỉ số RadGraph-XL | $\Delta$ (`PromptMRG++` − `Baseline`) | 95% CI | `p-value` |
-| :--- | :---: | :---: | :---: |
-| **`RG_E`** | **+0.0350** | `[+0.0196, +0.0498]` | **`0.000`** |
-| **`RG_ER`** | **+0.0332** | `[+0.0180, +0.0477]` | **`0.000`** |
-| **`RG_ER_bar`** | **+0.0484** | `[+0.0305, +0.0651]` | **`0.000`** |
-
-### 4.4. Minh họa định tính (Case Studies)
-- **Ca `ID=1100`:**
-  - *Bác sĩ (REF):* *"heart is large... bibasilar interstitial infiltrates and bilateral costophrenic blunting are present..."*
-  - *Baseline:* *"heart size and mediastinal contours appear within normal limits..."* *(bỏ sót)*
-  - *`PromptMRG++`:* *"the heart is enlarged... the lungs are hypoinflated with flattening of the bilateral costophrenic..."* *(phát hiện đúng tim to & tù góc sườn hoành)*
-- **Ca `ID=1112`:**
-  - *Bác sĩ (REF):* *"there is moderate cardiomegaly identified..."*
-  - *Baseline:* *"heart size within normal limits..."* *(bỏ sót)*
-  - *`PromptMRG++`:* *"the heart is enlarged..."* *(phát hiện đúng tim to)*
+## 6. Hướng dẫn chạy lại trên Kaggle / Colab
+1. Mở [notebooks/02_PromptMRG_Baseline_vs_RadDINO_Kaggle.ipynb](notebooks/02_PromptMRG_Baseline_vs_RadDINO_Kaggle.ipynb) trên **Kaggle** (khuyên dùng **GPU T4 x2**, gắn dataset `raddar/chest-xrays-indiana-university`, bật **Internet On**) hoặc **Google Colab**.
+2. Bấm **Run All** (~30–40 phút trên T4, ~15 phút trên L4). Kết quả tự động lưu vào `/kaggle/working/results/` và nén thành `iuxray_promptmrg_raddino_results.zip`.
 
 ---
 
-## 5. Hướng dẫn chạy lại thực nghiệm (Colab Pro L4 — ~10–15 phút)
-1. Mở [notebooks/01_PromptMRG_Baseline_vs_PromptMRGPlus_ColabL4.ipynb](notebooks/01_PromptMRG_Baseline_vs_PromptMRGPlus_ColabL4.ipynb) trên Google Colab.
-2. Chọn **`Runtime → Change runtime type → L4 GPU`** (hoặc A100/T4).
-3. Bấm **`Run all`**:
-   - Tự mount Google Drive và lưu kết quả trực tiếp vào `/content/drive/MyDrive/IUXray_PromptMRG/`.
-   - Tự tải IU X-Ray qua `kagglehub`, trích xuất nhãn CheXbert 14 bệnh lý và bộ nhớ truy hồi CLIP (thuần trên tập Train, 0% data leakage).
-   - Huấn luyện và đánh giá công bằng cả 2 nhánh (`PromptMRG_Baseline` vs `PromptMRG_Plus`) trên cùng 418 ca Test bằng trọn bộ: **Strict `BLEU-1..4`, `ROUGE-L`, `METEOR`, `RadGraph-XL (RG_E, RG_ER, RG_ER_bar)`, `BERTScore`, `RaTEScore`, `CheXbert-14/5`, `Unique/418`, và `Paired Bootstrap 95% CI`**.
-
----
-
-## 6. Hạn chế & Hướng phát triển (Limitations & Future Work)
-- **Mất cân bằng lớp trên tập nhỏ:** IU X-Ray chỉ có `1,945` ca train với ~85% mẫu âm tính nên `CheXbert5_uF1` vẫn còn thấp (`0.0876`, dù đã tăng ×5.7 so với Baseline) và còn hiện tượng lặp mẫu ở các ca bình thường (`Unique = 23/418`).
-- **Hướng mở rộng:** Pretrain trước trên tập lớn **MIMIC-CXR** (hoặc unfreeze các block cuối của `DenseNet-121`) và bổ sung **Ablation Study** tách riêng từng cải tiến (1 → 1+2 → 1+2+3).
+## 7. Hạn chế & Hướng phát triển
+- **Tập dữ liệu nhỏ & backbone đóng băng:** IU X-Ray chỉ có `1,945` ca train (~85% bình thường) nên `CheXbert5_uF1` trên 5 bệnh hiếm vẫn còn thấp khi giữ đóng băng `Rad-DINO`.
+- **Hướng mở rộng:** Fine-tune 1–2 block cuối của `Rad-DINO`, pretrain trước trên `MIMIC-CXR`, và bổ sung **Ablation Study** tách riêng từng cải tiến.
